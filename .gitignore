@@ -1,0 +1,17 @@
+*.har
+dom-sample.html
+*.log
+
+*.zip
+*.crx
+*.pem
+
+node_modules/
+.env
+.env.*
+
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
