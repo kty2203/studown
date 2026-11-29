@@ -1,10 +1,11 @@
 (() => {
+  if (window.__scribdNativePrinterInstalled) return;
+  window.__scribdNativePrinterInstalled = true;
+
   const ROOT_SELECTOR = '.outer_page_container';
   const PAGE_SELECTOR = '.outer_page[id^="outer_page_"]';
   const STATE_KEY = '__scribdNativePrinterStateV1';
   const PRINT_STYLE_ID = 'scribd-native-printer-style';
-  // Chrome làm tròn khổ giấy xuống (vd 1204px -> 1203.84px). Khổ @page luôn lớn hơn
-  // phần tử trang vài px để phần tử không tràn và sinh trang trắng.
   const PAGE_PAD = 4;
 
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -26,8 +27,8 @@
       return Number.isFinite(n) && n > 0 ? n : 0;
     };
     const computed = getComputedStyle(page);
-    let width = parse(page.style.width) || parse(computed.width) || page.offsetWidth;
-    let height = parse(page.style.height) || parse(computed.height) || page.offsetHeight;
+    let width = parse(computed.width) || page.offsetWidth || parse(page.style.width);
+    let height = parse(computed.height) || page.offsetHeight || parse(page.style.height);
     if (!width || !height) {
       const inner = page.querySelector('.newpage');
       if (inner) {
@@ -40,95 +41,176 @@
     return { width: Math.round(width * 100) / 100, height: Math.round(height * 100) / 100 };
   }
 
-  // ---- Ghi nhớ trạng thái gốc để restore() hoàn nguyên ----
-
   function addClass(state, element, className) {
-    if (!element) return;
-    if (!state.classSnapshots.has(element)) state.classSnapshots.set(element, element.getAttribute('class'));
-    element.classList.add(className);
+    if (!element || element.classList.contains(className)) return;
+    if (!element.hasAttribute('class')) state.classless.add(element);
     if (!state.addedClasses.has(element)) state.addedClasses.set(element, new Set());
     state.addedClasses.get(element).add(className);
+    element.classList.add(className);
   }
 
-  function snapshotAttr(state, element, name) {
+  function setAttr(state, element, name, value) {
     if (!state.attrSnapshots.has(element)) state.attrSnapshots.set(element, new Map());
     const attrs = state.attrSnapshots.get(element);
-    if (!attrs.has(name)) attrs.set(name, element.getAttribute(name));
+    if (!attrs.has(name)) attrs.set(name, { original: element.getAttribute(name), value });
+    element.setAttribute(name, value);
   }
 
-  function neutralizeBreaks(state, element) {
-    snapshotAttr(state, element, 'style');
-    for (const property of ['break-before', 'page-break-before', 'break-after', 'page-break-after']) {
-      element.style.setProperty(property, 'auto', 'important');
+  function normalizeContainer(state, element) {
+    setStyle(state, element, 'zoom', '1');
+    for (const property of ['break-before', 'break-after']) {
+      setStyle(state, element, property, 'auto');
     }
   }
 
-  // ---- Nạp các trang để Scribd render đầy đủ ----
+  function setStyle(state, element, property, value) {
+    const { style } = element;
+    const original = style.getPropertyValue(property);
+    const priority = style.getPropertyPriority(property);
+    if (original === value && priority === 'important') return;
+    if (!state.styleSnapshots.has(element)) {
+      state.styleSnapshots.set(element, new Map());
+      if (!element.hasAttribute('style')) state.styleless.add(element);
+    }
+    style.setProperty(property, value, 'important');
+    state.styleSnapshots.get(element).set(property, { original, priority, applied: style.getPropertyValue(property) });
+  }
 
-  async function waitForPage(page, timeoutMs = 700) {
+  function findScroller(root) {
+    for (let el = root.parentElement; el && el !== document.documentElement && el !== document.body; el = el.parentElement) {
+      const { overflowY } = getComputedStyle(el);
+      if ((overflowY === 'auto' || overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 1) return el;
+    }
+    return null;
+  }
+
+  function scrollToPage(page, scroller, block = 'start') {
+    const beforeY = scroller ? scroller.scrollTop : window.scrollY;
+    page.scrollIntoView({ block, behavior: 'instant' });
+    const afterY = scroller ? scroller.scrollTop : window.scrollY;
+    if (afterY === beforeY) {
+      const delta = afterY > 0 ? -1 : 1;
+      if (scroller) { scroller.scrollTop = afterY + delta; scroller.scrollTop = afterY; }
+      else { window.scrollBy(0, delta); window.scrollBy(0, -delta); }
+    }
+    scroller?.dispatchEvent(new Event('scroll'));
+    window.dispatchEvent(new Event('scroll'));
+  }
+
+  function promoteImages(state, root) {
+    for (const img of root.querySelectorAll('.image_layer img, img.absimg')) {
+      if (img.loading === 'lazy') setAttr(state, img, 'loading', 'eager');
+      const lazySrc = img.getAttribute('orig') || img.dataset.src || img.getAttribute('data-lazy-src');
+      const currentSrc = img.getAttribute('src');
+      if (lazySrc && currentSrc !== lazySrc && (!currentSrc || currentSrc.startsWith('data:'))) {
+        setAttr(state, img, 'src', lazySrc);
+      }
+    }
+  }
+
+  function canvasHasContent(canvas) {
+    if (!canvas.width || !canvas.height) return false;
+    const size = 64;
+    const context = new OffscreenCanvas(size, size).getContext('2d');
+    if (!context) return false;
+    try {
+      context.drawImage(canvas, 0, 0, size, size);
+      const { data } = context.getImageData(0, 0, size, size);
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i + 3] && (data[i] < 255 || data[i + 1] < 255 || data[i + 2] < 255)) return true;
+      }
+    } catch (error) {
+      if (error.name === 'SecurityError') return true;
+      throw error;
+    }
+    return false;
+  }
+
+  function pageLoaded(page) {
+    const text = page.querySelector('.text_layer')?.textContent?.trim();
+    const images = Array.from(page.querySelectorAll('.image_layer img, img.absimg'));
+    if (!images.every(img => img.complete && img.naturalWidth > 0)) return false;
+    return Boolean(text || images.length) ||
+      Array.from(page.querySelectorAll('.image_layer canvas')).some(canvasHasContent);
+  }
+
+  async function waitForPage(page, state, signal, scroller) {
     const start = Date.now();
-    while (Date.now() - start < timeoutMs) {
-      const text = page.querySelector('.text_layer')?.textContent?.trim();
-      const images = Array.from(page.querySelectorAll('.image_layer img'));
-      if (text || images.some(img => img.complete && img.naturalWidth > 0) || page.querySelector('.image_layer canvas')) return;
+    const deadline = start + 4500;
+    const nudges = [[500, 'center'], [1300, 'end'], [2400, 'start'], [3500, 'center']];
+    let nextNudge = 0;
+    while (Date.now() < deadline) {
+      signal.throwIfAborted();
+      promoteImages(state, page);
+      if (pageLoaded(page)) return true;
+      const elapsed = Date.now() - start;
+      if (nextNudge < nudges.length && elapsed >= nudges[nextNudge][0]) {
+        scrollToPage(page, scroller, nudges[nextNudge++][1]);
+      }
       await pause(100);
     }
+    return false;
   }
 
   async function hydrate(viewer, state, speedFactor = 1) {
+    const { signal } = state.controller;
+    const scroller = findScroller(viewer.root);
     const { scrollX, scrollY } = window;
-    state.scroll = { x: scrollX, y: scrollY };
+    state.scroll = {
+      x: scrollX,
+      y: scrollY,
+      el: scroller,
+      elX: scroller?.scrollLeft ?? 0,
+      elY: scroller?.scrollTop ?? 0
+    };
     const hydrationStyle = document.createElement('style');
     hydrationStyle.textContent = '.snp-hydrate-page{display:block!important;visibility:visible!important;opacity:1!important}';
     document.head.appendChild(hydrationStyle);
     state.hydrationStyle = hydrationStyle;
-    for (const { el: page } of viewer.pages) {
-      // Đưa từng trang vào khung nhìn để Scribd render theo cách thông thường.
+    for (const { el: page, index } of viewer.pages) {
+      signal.throwIfAborted();
       addClass(state, page, 'snp-hydrate-page');
-      page.scrollIntoView({ block: 'center', behavior: 'instant' });
-      for (const img of page.querySelectorAll('.image_layer img')) {
-        if (img.loading === 'lazy') {
-          snapshotAttr(state, img, 'loading');
-          img.loading = 'eager';
-        }
-      }
-      await waitForPage(page);
+      scrollToPage(page, scroller, 'start');
+      const loaded = await waitForPage(page, state, signal, scroller);
+      signal.throwIfAborted();
+      if (!loaded) throw new Error(`Scribd page ${index} did not load. Try printing again.`);
+      state.loadedPages++;
       await pause(Math.round(80 * speedFactor));
     }
-    for (const img of viewer.root.querySelectorAll('.outer_page .image_layer img')) {
-      if (img.loading === 'lazy') {
-        snapshotAttr(state, img, 'loading');
-        img.loading = 'eager';
-      }
-    }
+    signal.throwIfAborted();
+    promoteImages(state, viewer.root);
     await Promise.race([document.fonts?.ready || Promise.resolve(), pause(2500)]);
+    signal.throwIfAborted();
     await pause(250);
+    signal.throwIfAborted();
+    const currentPages = pagesIn(viewer.root);
+    if (!viewer.root.isConnected || currentPages.length !== viewer.pages.length ||
+        currentPages.some(({ el, index }, i) => el !== viewer.pages[i].el || index !== viewer.pages[i].index)) {
+      throw new Error('Scribd pages changed while loading. Try printing again.');
+    }
+    const missing = viewer.pages.find(({ el }) => !pageLoaded(el));
+    if (missing) throw new Error(`Scribd page ${missing.index} did not load. Try printing again.`);
     window.scrollTo(scrollX, scrollY);
+    if (scroller?.isConnected) scroller.scrollTo(state.scroll.elX, state.scroll.elY);
     hydrationStyle.remove();
   }
 
-  // ---- Chế độ in ----
-
-  // Chuyển container chứa các trang ra làm con trực tiếp của <body> và ẩn mọi thứ còn lại
-  // của site (thanh công cụ sticky, khung cuộn, quảng cáo, ...). restore() trả về vị trí cũ.
   function isolateContainer(state, root) {
     const moved = root.closest('.document_container') || root;
     state.moved = { node: moved, parent: moved.parentNode, next: moved.nextSibling };
     addClass(state, moved, 'snp-printwrap');
-    neutralizeBreaks(state, moved);
+    normalizeContainer(state, moved);
     for (const child of moved.children) {
-      if (child !== root && !child.contains(root)) addClass(state, child, 'snp-hide');
+      if (child !== root && !child.contains(root)) {
+        addClass(state, child, 'snp-hide');
+        setStyle(state, child, 'display', 'none');
+      }
     }
     document.body.appendChild(moved);
 
-    // Một số phần tử ở cấp <body> (vd iframe theo dõi) có sẵn style inline
-    // "display:block !important" nên thắng mọi luật CSS: phải ghi đè thẳng vào style inline.
     const hideBodyChild = el => {
       if (el === moved || el.nodeType !== 1) return;
-      snapshotAttr(state, el, 'style');
-      if (el.style.getPropertyValue('display') !== 'none' || el.style.getPropertyPriority('display') !== 'important') {
-        el.style.setProperty('display', 'none', 'important');
-      }
+      setStyle(state, el, 'display', 'none');
       state.bodyObserver.observe(el, { attributes: true, attributeFilter: ['style'] });
     };
     state.bodyObserver = new MutationObserver(mutations => {
@@ -141,10 +223,9 @@
     Array.from(document.body.children).forEach(hideBodyChild);
   }
 
-  // Bên trong root: giữ các wrapper trung gian (reset khoảng trống), ẩn quảng cáo/spacer/placeholder.
   function cleanRoot(state, root, pages) {
     addClass(state, root, 'snp-root');
-    neutralizeBreaks(state, root);
+    normalizeContainer(state, root);
 
     const wrappers = new Set();
     for (const { el } of pages) {
@@ -152,13 +233,13 @@
     }
     for (const wrapper of wrappers) {
       addClass(state, wrapper, 'snp-wrap');
-      neutralizeBreaks(state, wrapper);
+      normalizeContainer(state, wrapper);
     }
-    // querySelectorAll trả về theo thứ tự tài liệu nên cha luôn được xử lý trước con.
     for (const el of root.querySelectorAll('*')) {
       if (wrappers.has(el) || el.closest(PAGE_SELECTOR)) continue;
       if (el.parentElement?.classList.contains('snp-hide')) continue;
       addClass(state, el, 'snp-hide');
+      setStyle(state, el, 'display', 'none');
     }
   }
 
@@ -166,30 +247,31 @@
     for (const [position, { el: page, index }] of pages.entries()) {
       const size = pageSize(page);
       if (!size.width || !size.height) throw new Error(`Could not measure page ${index}.`);
-      // Làm tròn xuống để phần tử không bao giờ lớn hơn @page dù chỉ 0.01px.
       const width = Math.floor(size.width);
       const height = Math.floor(size.height);
       const isLast = position === pages.length - 1;
 
-      snapshotAttr(state, page, 'style');
       addClass(state, page, 'snp-page');
       if (isLast) addClass(state, page, 'snp-last-page');
-      const set = (property, value) => page.style.setProperty(property, value, 'important');
+      const set = (property, value) => setStyle(state, page, property, value);
       set('width', `${width}px`);
       set('height', `${height}px`);
-      set('overflow', 'hidden');
+      set('min-width', '0px');
+      set('min-height', '0px');
+      set('max-width', 'none');
+      set('max-height', 'none');
+      set('zoom', 'var(--snp-zoom, 1)');
+      set('transform', 'none');
+      set('overflow-x', 'hidden');
+      set('overflow-y', 'hidden');
       set('break-before', 'auto');
-      set('page-break-before', 'auto');
-      set('break-inside', 'avoid-page');
-      set('page-break-inside', 'avoid');
+      set('break-inside', 'avoid');
       set('break-after', isLast ? 'auto' : 'page');
-      set('page-break-after', isLast ? 'auto' : 'always');
       state.pageSizes.set(index, { width, height });
     }
   }
 
   function injectPrintStyle(state, pages) {
-    // Các trang cùng kích thước dùng chung một loại @page; chỉ đặt tên khi có nhiều kích thước.
     const sizes = new Map();
     for (const { index } of pages) {
       const { width, height } = state.pageSizes.get(index);
@@ -197,19 +279,27 @@
       if (!sizes.has(key)) sizes.set(key, { width, height, name: `snp_size_${key.replace(/[^a-zA-Z0-9_-]/g, '_')}` });
     }
     const list = Array.from(sizes.values());
+    const [first] = list;
+    const fitToSheet = (width, height) =>
+      `min(1,tan(atan2(100vh,${height + 2}px)),tan(atan2(100vw,${width + 2}px)))`;
     let pageRules;
     if (list.length > 1) {
+      const fitActive = `min(1,tan(atan2(max(0px,100vw - ${first.width + PAGE_PAD + 2}px,${first.width + PAGE_PAD - 2}px - 100vw,100vh - ${first.height + PAGE_PAD + 2}px,${first.height + PAGE_PAD - 2}px - 100vh),1px)))`;
       for (const { el: page, index } of pages) {
         const { width, height } = state.pageSizes.get(index);
-        snapshotAttr(state, page, 'data-snp-page-type');
-        page.setAttribute('data-snp-page-type', sizes.get(`${width}x${height}`).name);
+        setAttr(state, page, 'data-snp-page-type', sizes.get(`${width}x${height}`).name);
       }
-      pageRules = list.map(({ name, width, height }) =>
-        `@page ${name}{size:${width + PAGE_PAD}px ${height + PAGE_PAD}px;margin:0}` +
-        `.snp-page[data-snp-page-type="${name}"]{page:${name}!important;width:${width}px!important;height:${height}px!important}`
-      ).join('\n');
+      pageRules =
+        `@page{size:${first.width + PAGE_PAD}px ${first.height + PAGE_PAD}px;margin:0}\n` +
+        `:root{--snp-fit:${fitActive}}\n` +
+        list.map(({ name, width, height }) =>
+          `@page ${name}{size:${width + PAGE_PAD}px ${height + PAGE_PAD}px;margin:0}` +
+          `.snp-page[data-snp-page-type="${name}"]{page:${name}!important;width:${width}px!important;height:${height}px!important;--snp-zoom:max(calc(1 - var(--snp-fit)),${fitToSheet(width, height)})}`
+        ).join('\n');
     } else {
-      pageRules = `@page{size:${list[0].width + PAGE_PAD}px ${list[0].height + PAGE_PAD}px;margin:0}`;
+      pageRules =
+        `@page{size:${first.width + PAGE_PAD}px ${first.height + PAGE_PAD}px;margin:0}\n` +
+        `.snp-page{--snp-zoom:${fitToSheet(first.width, first.height)}}`;
     }
 
     const style = document.createElement('style');
@@ -217,7 +307,6 @@
     style.textContent = `
       @media print {
         ${pageRules}
-        @page { margin: 0; }
         html, body { margin:0!important; padding:0!important; width:auto!important; height:auto!important; min-height:0!important; overflow:visible!important; background:#fff!important; }
         html, body, .snp-printwrap, .snp-wrap, .snp-root { break-before:auto!important; page-break-before:auto!important; break-after:auto!important; page-break-after:auto!important; }
         html::before, html::after, body::before, body::after,
@@ -226,8 +315,8 @@
         html > body > :not(.snp-printwrap) { display:none!important; }
         .snp-printwrap, .snp-root, .snp-wrap { display:block!important; visibility:visible!important; position:static!important; inset:auto!important; width:auto!important; height:auto!important; min-width:0!important; min-height:0!important; max-width:none!important; max-height:none!important; margin:0!important; padding:0!important; border:0!important; overflow:visible!important; transform:none!important; filter:none!important; }
         .snp-root * { visibility:visible!important; }
-        .snp-page { display:block!important; position:relative!important; box-sizing:border-box!important; margin:0!important; padding:0!important; border:0!important; overflow:hidden!important; opacity:1!important; visibility:visible!important; break-before:auto!important; page-break-before:auto!important; break-inside:avoid-page!important; page-break-inside:avoid!important; break-after:page!important; page-break-after:always!important; }
-        .snp-last-page { break-after:auto!important; page-break-after:auto!important; }
+        body .snp-root .snp-page { display:block!important; position:relative!important; box-sizing:border-box!important; margin:0!important; padding:0!important; border:0!important; overflow:hidden!important; transform:none!important; opacity:1!important; visibility:visible!important; break-before:auto!important; page-break-before:auto!important; break-inside:avoid-page!important; page-break-inside:avoid!important; break-after:page!important; page-break-after:always!important; }
+        body .snp-root .snp-last-page { break-after:auto!important; page-break-after:auto!important; }
         .snp-hide, .snp-page :is(.b_tl,.b_tr,.b_br,.b_bl,.b_t,.b_r,.b_b,.b_l,.highlighter_canvas) { display:none!important; }
       }
     `;
@@ -235,8 +324,6 @@
     state.style = style;
   }
 
-  // React / docManager của Scribd có thể ghi đè thuộc tính class (vd bật/tắt "not_visible"),
-  // làm mất class snp-* của mình: gắn lại ngay nếu bị mất.
   function guardClasses(state) {
     state.observer = new MutationObserver(mutations => {
       for (const { target } of mutations) {
@@ -252,6 +339,8 @@
 
   function installPrintMode(viewer, state) {
     const { root, pages } = viewer;
+    setStyle(state, document.documentElement, 'zoom', '1');
+    setStyle(state, document.body, 'zoom', '1');
     isolateContainer(state, root);
     cleanRoot(state, root, pages);
     preparePages(state, pages);
@@ -259,9 +348,13 @@
     guardClasses(state);
   }
 
-  function restore() {
+  function restore({ keepScroll = false } = {}) {
     const state = window[STATE_KEY];
     if (!state) return { restored: false };
+    const scroll = keepScroll
+      ? { x: window.scrollX, y: window.scrollY, el: state.scroll?.el, elX: state.scroll?.el?.scrollLeft ?? 0, elY: state.scroll?.el?.scrollTop ?? 0 }
+      : state.scroll;
+    state.controller.abort();
     state.observer?.disconnect();
     state.bodyObserver?.disconnect();
     state.style?.remove();
@@ -273,17 +366,28 @@
         else parent.appendChild(node);
       }
     }
-    for (const [element, originalClass] of state.classSnapshots) {
-      if (originalClass === null) element.removeAttribute('class');
-      else element.setAttribute('class', originalClass);
+    for (const [element, names] of state.addedClasses) {
+      element.classList.remove(...names);
+      if (state.classless.has(element) && !element.classList.length) element.removeAttribute('class');
+    }
+    for (const [element, properties] of state.styleSnapshots) {
+      for (const [property, { original, priority, applied }] of properties) {
+        if (element.style.getPropertyValue(property) !== applied || element.style.getPropertyPriority(property) !== 'important') continue;
+        element.style.setProperty(property, original, priority);
+      }
+      if (state.styleless.has(element) && !element.style.length) element.removeAttribute('style');
     }
     for (const [element, attrs] of state.attrSnapshots) {
-      for (const [name, originalValue] of attrs) {
-        if (originalValue === null) element.removeAttribute(name);
-        else element.setAttribute(name, originalValue);
+      for (const [name, { original, value }] of attrs) {
+        if (element.getAttribute(name) !== value) continue;
+        if (original === null) element.removeAttribute(name);
+        else element.setAttribute(name, original);
       }
     }
-    if (state.scroll) window.scrollTo(state.scroll.x, state.scroll.y);
+    if (scroll) {
+      window.scrollTo({ left: scroll.x, top: scroll.y, behavior: keepScroll ? 'instant' : 'auto' });
+      if (scroll.el?.isConnected) scroll.el.scrollTo({ left: scroll.elX, top: scroll.elY, behavior: 'instant' });
+    }
     delete window[STATE_KEY];
     return { restored: true };
   }
@@ -292,15 +396,18 @@
     const viewer = findViewer();
     if (!viewer) return { ok: false, error: 'Could not find the Scribd document viewer.' };
     const existing = window[STATE_KEY];
-    if (existing?.phase === 'preparing') return { ok: false, error: 'The document is still being prepared.' };
-    if (existing?.phase === 'ready') return { ok: true, pageCount: existing.pageCount };
+    if (existing) return { ok: false, error: 'A print job is already running.' };
 
     const state = {
       phase: 'preparing',
+      controller: new AbortController(),
       pageCount: viewer.pages.length,
-      classSnapshots: new Map(),
+      loadedPages: 0,
+      classless: new Set(),
       addedClasses: new Map(),
       attrSnapshots: new Map(),
+      styleSnapshots: new Map(),
+      styleless: new Set(),
       pageSizes: new Map(),
       observer: null,
       bodyObserver: null,
@@ -313,42 +420,34 @@
     try {
       const speedFactor = Number.isFinite(options.speedFactor) ? options.speedFactor : 1;
       await hydrate(viewer, state, Math.min(2, Math.max(0.4, speedFactor)));
+      state.controller.signal.throwIfAborted();
       installPrintMode(viewer, state);
-      state.phase = 'ready';
+      state.phase = 'printing';
+      window.print();
       return { ok: true, pageCount: state.pageCount };
     } catch (error) {
-      restore();
+      if (window[STATE_KEY] === state) restore();
       return { ok: false, error: error.message || String(error) };
     }
   }
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message?.type === 'SNP_PING') {
-      const viewer = findViewer();
       const state = window[STATE_KEY];
-      sendResponse({ pageCount: state?.pageCount ?? viewer?.pages.length ?? 0, phase: state?.phase });
+      sendResponse({ pageCount: state?.pageCount ?? findViewer()?.pages.length ?? 0,
+        loadedPages: state?.loadedPages, phase: state?.phase });
       return;
     }
     if (message?.type === 'SNP_START') {
       start(message.options || {}).then(sendResponse).catch(error => sendResponse({ ok: false, error: error.message }));
       return true;
     }
-    if (message?.type === 'SNP_PRINT') {
-      try {
-        if (window[STATE_KEY]?.phase !== 'ready') throw new Error('The page is not ready to print.');
-        window.print();
-        sendResponse({ ok: true });
-      } catch (error) {
-        sendResponse({ ok: false, error: error.message });
-      }
-      return;
-    }
     if (message?.type === 'SNP_RESTORE') {
-      sendResponse(window[STATE_KEY]?.phase === 'ready' ? restore() : { restored: false });
+      sendResponse(restore({ keepScroll: true }));
     }
   });
 
   window.addEventListener('afterprint', () => {
-    if (window[STATE_KEY]?.phase === 'ready') restore();
+    if (window[STATE_KEY]?.phase === 'printing') restore();
   });
 })();

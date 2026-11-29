@@ -1,5 +1,5 @@
 const printButton = document.getElementById('printBtn');
-const restoreButton = document.getElementById('restoreBtn');
+const cancelButton = document.getElementById('cancelBtn');
 const statusLine = document.getElementById('status');
 const feedback = document.getElementById('feedback');
 const speedRange = document.getElementById('speedRange');
@@ -7,6 +7,7 @@ const speedLabel = document.getElementById('speedLabel');
 const clearButton = document.getElementById('clearBtn');
 
 const NS = 'studocu-native-print';
+const SCRIBD_URL = /^https:\/\/(?:[a-z0-9-]+\.)*scribd\.com\//i;
 
 const SPEEDS = {
   1: { label: 'Slow', scrollStep: 0.125, scribdFactor: 2.5 },
@@ -20,9 +21,13 @@ let site;
 let scribdFrameId;
 let pollTimer;
 let clearingCookies = false;
+let cancelling = false;
+let printAttempt;
+let scribdBusy = false;
 
-function setStatus(message, visible = false) {
-  statusLine.textContent = message;
+function setStatus(message, visible = false, progress = false) {
+  if (statusLine.textContent !== message) statusLine.textContent = message;
+  statusLine.classList.toggle('visually-hidden', !progress);
   if (visible) {
     feedback.textContent = message;
     feedback.hidden = false;
@@ -30,27 +35,23 @@ function setStatus(message, visible = false) {
 }
 
 function showStudocu(state) {
-  setStatus(state.message || 'Ready', state.phase === 'error');
-  const busy = state.phase === 'printing' || state.phase === 'preparing';
-  printButton.disabled = busy || clearingCookies;
-  speedRange.disabled = busy || clearingCookies;
-  clearButton.disabled = busy || clearingCookies;
-  restoreButton.hidden = state.phase !== 'printing';
+  let message = state.message || 'Ready';
   if (state.phase === 'printing' && state.textPageCount !== undefined) {
-    statusLine.textContent += ` • Pages with text: ${state.textPageCount}`;
+    message += ` • Pages with text: ${state.textPageCount}`;
   }
+  setStatus(message, state.phase === 'error', state.phase === 'preparing');
+  const busy = printAttempt || state.phase === 'printing' || state.phase === 'preparing';
+  printButton.disabled = busy || cancelling || clearingCookies;
+  speedRange.disabled = printButton.disabled;
+  clearButton.disabled = printButton.disabled;
+  cancelButton.disabled = !busy || cancelling;
 }
-
-/* ==============================
-   STUDOCU
-============================== */
 
 async function injectStudocu() {
   await chrome.scripting.insertCSS({ target: { tabId: currentTab.id }, files: ['native-print.css'] });
   await chrome.scripting.executeScript({ target: { tabId: currentTab.id }, files: ['native-print.js'] });
 }
 
-// Gửi lệnh; nếu content script không còn (trang vừa reload) thì inject lại rồi gửi lại.
 async function sendStudocu(command, options) {
   const msg = { namespace: NS, command, ...(options ? { options } : {}) };
   try {
@@ -71,7 +72,6 @@ async function connectStudocu() {
   }, 500);
 }
 
-// Reload tab và chờ tải xong (có timeout phòng trường hợp không nhận được sự kiện).
 function reloadAndWait(tabId, timeoutMs = 20000) {
   return new Promise((resolve, reject) => {
     let sawLoading = false;
@@ -92,18 +92,22 @@ function reloadAndWait(tabId, timeoutMs = 20000) {
   });
 }
 
-/* ==============================
-   SCRIBD
-============================== */
-
 async function getScribdFrames() {
   const frames = await chrome.webNavigation.getAllFrames({ tabId: currentTab.id });
   const found = [];
-  for (const frame of frames || []) {
+  for (const { frameId, url } of frames || []) {
+    if (!SCRIBD_URL.test(url)) continue;
+    const ping = () => chrome.tabs.sendMessage(currentTab.id, { type: 'SNP_PING' }, { frameId });
     try {
-      const response = await chrome.tabs.sendMessage(currentTab.id, { type: 'SNP_PING' }, { frameId: frame.frameId });
-      if (response?.pageCount) found.push({ frameId: frame.frameId, ...response });
-    } catch { /* Không phải frame chứa viewer Scribd. */ }
+      let response;
+      try {
+        response = await ping();
+      } catch {
+        await chrome.scripting.executeScript({ target: { tabId: currentTab.id, frameIds: [frameId] }, files: ['content.js'] });
+        response = await ping();
+      }
+      if (response?.pageCount) found.push({ frameId, ...response });
+    } catch {}
   }
   return found.sort((a, b) => b.pageCount - a.pageCount);
 }
@@ -112,30 +116,50 @@ async function connectScribd() {
   const [viewer] = await getScribdFrames();
   if (!viewer) throw new Error('No Scribd pages found. Open a document and try again.');
   scribdFrameId = viewer.frameId;
-  setStatus(`Pages found: ${viewer.pageCount}`);
-  printButton.disabled = false;
-  restoreButton.hidden = viewer.phase !== 'ready';
+  showScribd(viewer);
+  pollTimer = setInterval(async () => {
+    if ((!printAttempt && !scribdBusy) || cancelling) return;
+    try {
+      const state = await sendScribd('SNP_PING');
+      if (state && !cancelling && (state.phase || !printAttempt)) showScribd(state);
+    } catch {
+      clearInterval(pollTimer);
+    }
+  }, 500);
 }
 
-/* ==============================
-   KHỞI TẠO
-============================== */
+function sendScribd(type, options) {
+  return chrome.tabs.sendMessage(currentTab.id, { type, options }, { frameId: scribdFrameId });
+}
+
+function showScribd(state) {
+  scribdBusy = Boolean(state.phase);
+  printButton.disabled = scribdBusy;
+  speedRange.disabled = scribdBusy;
+  cancelButton.disabled = state.phase !== 'preparing';
+  if (state.phase === 'preparing') {
+    setStatus(`Loading pages… ${state.loadedPages}/${state.pageCount}`, false, true);
+  } else if (state.phase === 'printing') {
+    setStatus('Opening the print dialog…', false, true);
+  } else {
+    setStatus(`Pages found: ${state.pageCount}`);
+  }
+}
 
 async function initialize() {
   [currentTab] = await chrome.tabs.query({ active: true, currentWindow: true });
   const url = currentTab?.url || '';
   if (/^https?:\/\/(?:[^/]+\.)?studocu\.(?:com|vn)(?:\/|$)/i.test(url)) {
     site = 'studocu';
+    document.getElementById('cookieHint').hidden = false;
+    clearButton.hidden = false;
     clearButton.disabled = false;
-    clearButton.title = 'Clear Studocu cookies and reload the page';
     const saved = localStorage.getItem('studocu-print-speed');
     if (saved && SPEEDS[saved]) speedRange.value = saved;
     speedLabel.textContent = SPEEDS[speedRange.value].label;
     await connectStudocu();
-  } else if (/^https:\/\/(?:www\.)?scribd\.com\//i.test(url)) {
+  } else if (SCRIBD_URL.test(url)) {
     site = 'scribd';
-    clearButton.disabled = true;
-    clearButton.title = 'Only available on Studocu';
     const saved = localStorage.getItem('studocu-print-speed');
     if (saved && SPEEDS[saved]) speedRange.value = saved;
     speedLabel.textContent = SPEEDS[speedRange.value].label;
@@ -155,46 +179,63 @@ printButton.addEventListener('click', async () => {
   feedback.hidden = true;
   printButton.disabled = true;
   speedRange.disabled = true;
+  cancelButton.disabled = false;
+  const attempt = {};
+  printAttempt = attempt;
   try {
     if (site === 'studocu') {
       const selected = SPEEDS[speedRange.value] || SPEEDS[2];
-      showStudocu(await sendStudocu('start', { scrollStep: selected.scrollStep }));
+      const state = await sendStudocu('start', { scrollStep: selected.scrollStep });
+      if (printAttempt === attempt) {
+        printAttempt = undefined;
+        showStudocu(state);
+      }
     } else if (site === 'scribd') {
-      setStatus('Loading pages and preparing the print layout…');
+      setStatus('Loading pages and preparing the print layout…', false, true);
       const selected = SPEEDS[speedRange.value] || SPEEDS[2];
-      const prepared = await chrome.tabs.sendMessage(currentTab.id, {
-        type: 'SNP_START', options: { speedFactor: selected.scribdFactor }
-      }, { frameId: scribdFrameId });
-      if (!prepared?.ok) throw new Error(prepared?.error || 'Could not prepare the Scribd pages.');
-      restoreButton.hidden = false;
-      setStatus(`Pages ready: ${prepared.pageCount}. Opening the print dialog…`);
-      const printed = await chrome.tabs.sendMessage(currentTab.id, { type: 'SNP_PRINT' }, { frameId: scribdFrameId });
-      if (!printed?.ok) throw new Error(printed?.error || 'Could not open the print dialog.');
-      printButton.disabled = false;
+      const result = await sendScribd('SNP_START', { speedFactor: selected.scribdFactor });
+      if (printAttempt !== attempt) return;
+      if (!result?.ok) throw new Error(result?.error || 'Could not print the Scribd pages.');
+      const state = await sendScribd('SNP_PING');
+      if (printAttempt === attempt) showScribd(state);
     }
   } catch (error) {
+    if (printAttempt !== attempt) return;
     setStatus(error.message || 'Could not prepare the page.', true);
     printButton.disabled = false;
     speedRange.disabled = false;
+    cancelButton.disabled = true;
+    if (site === 'scribd') scribdBusy = false;
   } finally {
-    if (site === 'scribd') speedRange.disabled = false;
+    if (printAttempt === attempt) printAttempt = undefined;
   }
 });
 
-restoreButton.addEventListener('click', async () => {
+cancelButton.addEventListener('click', async () => {
   feedback.hidden = true;
-  restoreButton.disabled = true;
+  printAttempt = undefined;
+  cancelling = true;
+  cancelButton.disabled = true;
+  printButton.disabled = true;
+  speedRange.disabled = true;
   try {
     if (site === 'studocu') {
-      showStudocu(await sendStudocu('restore'));
+      const state = await sendStudocu('restore');
+      cancelling = false;
+      showStudocu(state);
     } else if (site === 'scribd') {
-      const result = await chrome.tabs.sendMessage(currentTab.id, { type: 'SNP_RESTORE' }, { frameId: scribdFrameId });
-      restoreButton.hidden = true;
-      setStatus(result?.restored ? 'Scribd page restored.' : 'No print layout to restore.');
+      await sendScribd('SNP_RESTORE');
+      scribdBusy = false;
+      printButton.disabled = false;
+      speedRange.disabled = false;
     }
+    setStatus('Print cancelled.', true);
   } catch (error) {
-    setStatus(error.message || 'Could not restore the page.', true);
-  } finally { restoreButton.disabled = false; }
+    setStatus(error.message || 'Could not cancel printing.', true);
+    cancelButton.disabled = false;
+  } finally {
+    cancelling = false;
+  }
 });
 
 clearButton.addEventListener('click', async () => {

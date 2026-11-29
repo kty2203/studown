@@ -9,8 +9,8 @@
 <body>
   <main class="app">
     <header>
-      <h1>studown <small class="version">v1.0</small></h1>
-      <p>Clear cookies before printing.</p>
+      <h1>studown <small class="version">v1.1</small></h1>
+      <p id="cookieHint" hidden>Clear cookies before printing.</p>
     </header>
 
     <div id="status" class="visually-hidden" role="status"></div>
@@ -24,9 +24,11 @@
       <div class="speed-scale"><span>Slow</span><span>Very fast</span></div>
     </section>
 
-    <button id="clearBtn" disabled title="Only available on Studocu">Clear Studocu cookies &amp; reload</button>
-    <button id="printBtn" class="primary" disabled>Print to PDF</button>
-    <button id="restoreBtn" hidden>Restore page</button>
+    <button id="clearBtn" hidden disabled title="Clear Studocu cookies and reload the page">Clear Studocu cookies &amp; reload</button>
+    <div class="print-actions">
+      <button id="printBtn" class="primary" disabled>Print to PDF</button>
+      <button id="cancelBtn" disabled>Never mind</button>
+    </div>
     <p id="feedback" aria-hidden="true" hidden></p>
   </main>
   <script src="popup.js"></script>

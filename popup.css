@@ -81,6 +81,12 @@ button {
   cursor: pointer;
 }
 
+.print-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
 .primary {
   background: #aeb8c4;
   color: #202226;

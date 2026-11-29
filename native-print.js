@@ -20,18 +20,21 @@
   let pageEls = [];
   let touched = [];
   let savedScroll = null;
+  let printController;
+  let preparation;
   const originalPageStyles = new Map();
   const originalImageAttrs = new Map();
+
+  const PAGE_PAD = 4;
 
   const hasText = p =>
     Boolean(p.textContent.trim());
 
-
-  // ============================================================
-  // RESTORE
-  // ============================================================
-
-  function restore(message = 'Original page restored.') {
+  function restore(message = 'Original page restored.', { keepScroll = false } = {}) {
+    const scroll = keepScroll ? { x: window.scrollX, y: window.scrollY } : savedScroll;
+    savedScroll = null;
+    printController?.abort();
+    printController = undefined;
     document.body?.classList.remove('studocu-native-print');
 
     touched.forEach(el => {
@@ -67,16 +70,11 @@
     touched = [];
     pageEls = [];
 
-    /*
-     * Quay lại vị trí scroll ban đầu
-     * sau khi đóng Print Preview.
-     */
-    if (savedScroll) {
-      const { x, y } = savedScroll;
-      savedScroll = null;
-
+    if (keepScroll) {
+      window.scrollTo({ left: scroll.x, top: scroll.y, behavior: 'instant' });
+    } else if (scroll) {
       requestAnimationFrame(() => {
-        window.scrollTo(x, y);
+        window.scrollTo(scroll.x, scroll.y);
       });
     }
 
@@ -87,11 +85,6 @@
       textPageCount: 0
     });
   }
-
-
-  // ============================================================
-  // PAGE INDEX
-  // ============================================================
 
   function readIndex(p) {
     const el =
@@ -107,19 +100,11 @@
     return raw?.trim() && Number.isSafeInteger(index) && index >= 0 ? index : null;
   }
 
-
-  // ============================================================
-  // COLLECT PAGE-CONTENT
-  // ============================================================
-
   function collectPages(includeGaps = true) {
     const all = [
       ...document.querySelectorAll('.page-content')
     ];
 
-    /*
-     * Chỉ lấy page-content ngoài cùng.
-     */
     const outer = all.filter(
       p => !p.parentElement?.closest('.page-content')
     );
@@ -139,16 +124,19 @@
     }
 
     const missing = { count: 0, sample: [] };
-    if (includeGaps && indexed.size === entries.length) {
-      entries.sort((a, b) => a.index - b.index);
-      for (let i = 1; i < entries.length; i++) {
-        const first = entries[i - 1].index + 1;
-        const end = entries[i].index;
+    if (includeGaps) {
+      const unnumbered = entries.length - indexed.size;
+      const ordered = unnumbered ? [...indexed.values()] : entries;
+      ordered.sort((a, b) => a.index - b.index);
+      for (let i = 1; i < ordered.length; i++) {
+        const first = ordered[i - 1].index + 1;
+        const end = ordered[i].index;
         missing.count += end - first;
-        for (let index = first; index < end && missing.sample.length < 10; index++) {
+        for (let index = first; !unnumbered && index < end && missing.sample.length < 10; index++) {
           missing.sample.push(index);
         }
       }
+      missing.count = Math.max(0, missing.count - unnumbered);
     }
     return {
       pages: entries.map(({ page }) => page),
@@ -157,11 +145,6 @@
       rawCount: all.length
     };
   }
-
-
-  // ============================================================
-  // MARK PRINT LAYOUT
-  // ============================================================
 
   function markLayout(pages) {
     const keep = new Set();
@@ -190,6 +173,12 @@
           !pageSet.has(ch)
         ) {
           ch.classList.add('sn-hide');
+          originalPageStyles.set(ch, [[
+            'display',
+            ch.style.getPropertyValue('display'),
+            ch.style.getPropertyPriority('display')
+          ]]);
+          ch.style.setProperty('display', 'none', 'important');
           touched.push(ch);
         }
       });
@@ -210,15 +199,6 @@
     );
   }
 
-
-  // ============================================================
-  // HYDRATION CHECK
-  // ============================================================
-
-  /*
-   * Xem page-content đã được Studocu
-   * populate dữ liệu hay chưa.
-   */
   function hasMaterializedContent(p) {
     if (hasText(p)) {
       return true;
@@ -227,8 +207,6 @@
     return Boolean(
       p.querySelector(
         [
-          'img',
-          'picture',
           'svg',
           'canvas',
           'table',
@@ -239,9 +217,8 @@
           'embed'
         ].join(',')
       )
-    );
+    ) || Array.from(p.querySelectorAll('img')).some(img => img.complete && img.naturalWidth > 0);
   }
-
 
   function hydrationStats() {
     const { pages } = collectPages(false);
@@ -256,19 +233,11 @@
     };
   }
 
-
-  // ============================================================
-  // AUTO SCROLL -> HYDRATE DOM
-  // ============================================================
-
-async function hydrateAllPages(scrollStep = 0.25) {
-      const scroller =
+  async function hydrateAllPages(scrollStep, signal) {
+    const scroller =
       document.scrollingElement ||
       document.documentElement;
 
-    /*
-     * Nhớ vị trí ban đầu.
-     */
     if (!savedScroll) {
       savedScroll = {
         x: window.scrollX,
@@ -276,9 +245,6 @@ async function hydrateAllPages(scrollStep = 0.25) {
       };
     }
 
-    /*
-     * Tạm thời tắt smooth scrolling.
-     */
     const oldScrollBehavior =
       scroller.style.getPropertyValue(
         'scroll-behavior'
@@ -295,27 +261,10 @@ async function hydrateAllPages(scrollStep = 0.25) {
       'important'
     );
 
-    /*
-     * Tài liệu dài 300 trang vẫn có đủ thời gian.
-     *
-     * Đây chỉ là timeout TỐI ĐA.
-     * Nếu xuống đáy và DOM ổn định sớm thì thoát ngay.
-     */
     const maxWaitMs = 120000;
 
     const scrollDelayMs = 10;
 
-    /*
-     * Mỗi nhịp đi xuống 1/4 viewport.
-     *
-     * 0.25 = 25% viewport.
-     */
-
-    /*
-     * Khi tới đáy:
-     * nếu số page hydrate không thay đổi
-     * trong 1.5 giây thì xem như hoàn tất.
-     */
     const stableNeededMs = 1500;
 
     const startedAt =
@@ -329,16 +278,13 @@ async function hydrateAllPages(scrollStep = 0.25) {
     let nextProgressCheck = startedAt;
 
     try {
+      window.scrollTo({ left: window.scrollX, top: 0, behavior: 'instant' });
+      await sleep(scrollDelayMs);
+      signal.throwIfAborted();
       while (
         performance.now() - startedAt <
         maxWaitMs
       ) {
-        /*
-         * scrollHeight có thể tăng trong lúc
-         * Studocu populate thêm DOM.
-         *
-         * Vì vậy phải tính maxY lại mỗi vòng.
-         */
         const maxY =
           Math.max(
             0,
@@ -346,9 +292,6 @@ async function hydrateAllPages(scrollStep = 0.25) {
               window.innerHeight
           );
 
-        /*
-         * Đi xuống 1/4 viewport mỗi nhịp.
-         */
         const nextY =
           Math.min(
             window.scrollY +
@@ -362,13 +305,10 @@ async function hydrateAllPages(scrollStep = 0.25) {
           nextY
         );
 
-        /*
-         * Cho Studocu thời gian xử lý scroll,
-         * IntersectionObserver, render DOM...
-         */
         await sleep(
           scrollDelayMs
         );
+        signal.throwIfAborted();
 
         if (performance.now() < nextProgressCheck) continue;
         nextProgressCheck = performance.now() + 100;
@@ -386,10 +326,6 @@ async function hydrateAllPages(scrollStep = 0.25) {
           pageCount: total
         });
 
-        /*
-         * Nếu số page hydrate thay đổi,
-         * reset timer ổn định.
-         */
         if (
           hydrated !== lastHydrated ||
           total !== lastTotal
@@ -404,10 +340,6 @@ async function hydrateAllPages(scrollStep = 0.25) {
             performance.now();
         }
 
-        /*
-         * Chỉ xét "ổn định" khi đã
-         * thực sự xuống gần cuối trang.
-         */
         const reachedBottom = window.scrollY + window.innerHeight >= scroller.scrollHeight - 10;
 
         if (
@@ -416,35 +348,14 @@ async function hydrateAllPages(scrollStep = 0.25) {
             stableSince >=
             stableNeededMs
         ) {
-          return {
-            hydrated,
-            total,
-            timedOut: false
-          };
+          return true;
         }
       }
 
-      /*
-       * Timeout:
-       * vẫn tiếp tục in bằng những dữ liệu
-       * đã hydrate được thay vì treo extension.
-       */
-      const {
-        hydrated,
-        total
-      } = hydrationStats();
-
-      return {
-        hydrated,
-        total,
-        timedOut: true
-      };
+      return false;
     }
 
     finally {
-      /*
-       * Khôi phục scroll-behavior cũ.
-       */
       if (oldScrollBehavior) {
         scroller.style.setProperty(
           'scroll-behavior',
@@ -461,11 +372,6 @@ async function hydrateAllPages(scrollStep = 0.25) {
     }
   }
 
-
-  // ============================================================
-  // FORCE IMAGE LAZY -> EAGER
-  // ============================================================
-
   function setImageAttribute(element, name, value) {
     if (!originalImageAttrs.has(element)) originalImageAttrs.set(element, new Map());
     const attrs = originalImageAttrs.get(element);
@@ -473,7 +379,7 @@ async function hydrateAllPages(scrollStep = 0.25) {
     element.setAttribute(name, value);
   }
 
-  async function forceEagerImages(pages) {
+  async function forceEagerImages(pages, signal) {
     const imgSet = new Set();
     const sourceSet = new Set();
 
@@ -496,10 +402,6 @@ async function hydrateAllPages(scrollStep = 0.25) {
     const imgs = [...imgSet];
     const sources = [...sourceSet];
 
-
-    /*
-     * SOURCE trong picture.
-     */
     sources.forEach(source => {
       const lazySrcset =
         source.dataset.srcset ||
@@ -518,23 +420,9 @@ async function hydrateAllPages(scrollStep = 0.25) {
       }
     });
 
-
-    /*
-     * IMG
-     */
     imgs.forEach(img => {
-      /*
-       * Quan trọng:
-       * Studocu đã tạo <img> rồi
-       * thì mới chuyển lazy -> eager.
-       */
       if (img.loading === 'lazy') setImageAttribute(img, 'loading', 'eager');
 
-
-      /*
-       * Hỗ trợ các dạng lazy URL
-       * thường gặp.
-       */
       const lazySrc =
         img.dataset.src ||
         img.getAttribute(
@@ -550,7 +438,6 @@ async function hydrateAllPages(scrollStep = 0.25) {
           'data-url'
         );
 
-
       const lazySrcset =
         img.dataset.srcset ||
         img.getAttribute(
@@ -560,7 +447,6 @@ async function hydrateAllPages(scrollStep = 0.25) {
           'data-lazy-srcset'
         );
 
-
       if (
         lazySrcset &&
         !img.getAttribute('srcset')
@@ -568,15 +454,9 @@ async function hydrateAllPages(scrollStep = 0.25) {
         setImageAttribute(img, 'srcset', lazySrcset);
       }
 
-
       const currentSrc =
         img.getAttribute('src');
 
-      /*
-       * Nếu src hiện tại chưa có,
-       * hoặc chỉ là data placeholder,
-       * dùng URL thật từ data-*.
-       */
       if (
         lazySrc &&
         (
@@ -588,10 +468,6 @@ async function hydrateAllPages(scrollStep = 0.25) {
       }
     });
 
-
-    /*
-     * Chỉ lấy các img thực sự có URL.
-     */
     const loadable =
       imgs.filter(img =>
         Boolean(
@@ -601,14 +477,12 @@ async function hydrateAllPages(scrollStep = 0.25) {
         )
       );
 
-
     if (!loadable.length) {
       return {
         total: 0,
         loaded: 0
       };
     }
-
 
     Object.assign(state, {
       phase: 'preparing',
@@ -617,21 +491,10 @@ async function hydrateAllPages(scrollStep = 0.25) {
         `Images to load: ${loadable.length}…`
     });
 
-
-    /*
-     * Tất cả ảnh được chờ song song.
-     *
-     * Không phải:
-     * ảnh 1 xong -> ảnh 2 -> ảnh 3...
-     */
-    const maxImageWaitMs = 15000;
-
+    const imageWait = AbortSignal.any([signal, AbortSignal.timeout(15000)]);
 
     await Promise.allSettled(
       loadable.map(img => {
-        /*
-         * Ảnh đã tải hoặc đã lỗi xong.
-         */
         if (img.complete) {
           return Promise.resolve();
         }
@@ -643,9 +506,9 @@ async function hydrateAllPages(scrollStep = 0.25) {
             if (done) return;
 
             done = true;
-            clearTimeout(timer);
             img.removeEventListener('load', finish);
             img.removeEventListener('error', finish);
+            imageWait.removeEventListener('abort', finish);
             resolve();
           };
 
@@ -661,18 +524,10 @@ async function hydrateAllPages(scrollStep = 0.25) {
             { once: true }
           );
 
-          /*
-           * Một ảnh không được phép
-           * treo toàn bộ extension.
-           */
-          const timer = setTimeout(
-            finish,
-            maxImageWaitMs
-          );
+          imageWait.addEventListener('abort', finish, { once: true });
         });
       })
     );
-
 
     const loaded =
       loadable.filter(
@@ -681,39 +536,18 @@ async function hydrateAllPages(scrollStep = 0.25) {
           img.naturalWidth > 0
       ).length;
 
-
     return {
       total: loadable.length,
       loaded
     };
   }
 
-
-  // ============================================================
-  // MEASURE PAGE
-  // ============================================================
-
-  /*
-   * Giữ nguyên:
-   *
-   * - crop khoảng trắng bên phải
-   * - không đổi font
-   * - không scale
-   * - không crop chiều cao
-   */
   function measure(p) {
     const pageRect =
       p.getBoundingClientRect();
 
     let contentRight = 0;
 
-
-    /*
-     * 1. Media thật.
-     *
-     * Không đo tất cả div vì wrapper Studocu
-     * thường rộng bằng viewport.
-     */
     p.querySelectorAll(
       [
         'table',
@@ -754,10 +588,6 @@ async function hydrateAllPages(scrollStep = 0.25) {
       }
     });
 
-
-    /*
-     * 2. Text thật.
-     */
     const walker =
       document.createTreeWalker(
         p,
@@ -793,12 +623,10 @@ async function hydrateAllPages(scrollStep = 0.25) {
         }
       }
 
-
       const range =
         document.createRange();
 
       range.selectNodeContents(node);
-
 
       for (
         const r of
@@ -817,14 +645,9 @@ async function hydrateAllPages(scrollStep = 0.25) {
         }
       }
 
-
       range.detach?.();
     }
 
-
-    /*
-     * Width gốc fallback.
-     */
     const originalW =
       Math.ceil(
         Math.max(
@@ -834,10 +657,6 @@ async function hydrateAllPages(scrollStep = 0.25) {
         )
       );
 
-
-    /*
-     * Chừa 16px bên phải.
-     */
     const croppedW =
       contentRight > 0
         ? Math.ceil(
@@ -845,10 +664,6 @@ async function hydrateAllPages(scrollStep = 0.25) {
           )
         : originalW;
 
-
-    /*
-     * Height giữ nguyên hoàn toàn.
-     */
     const h =
       Math.ceil(
         Math.max(
@@ -858,7 +673,6 @@ async function hydrateAllPages(scrollStep = 0.25) {
         )
       );
 
-
     return {
       w:
         Math.min(
@@ -866,41 +680,24 @@ async function hydrateAllPages(scrollStep = 0.25) {
           croppedW
         ),
 
-      h,
-
-      boxW:
-        p.offsetWidth,
-
-      boxH:
-        p.offsetHeight,
-
-      scrollW:
-        p.scrollWidth,
-
-      scrollH:
-        p.scrollHeight
+      h
     };
   }
 
-
-  // ============================================================
-  // START
-  // ============================================================
-
   async function start(options = {}) {
-      const requestedStep =
-    Number(options.scrollStep);
+    const requestedStep =
+      Number(options.scrollStep);
 
-  const scrollStep =
-    Number.isFinite(requestedStep)
-      ? Math.min(
-          1,
-          Math.max(
-            0.05,
-            requestedStep
+    const scrollStep =
+      Number.isFinite(requestedStep)
+        ? Math.min(
+            1,
+            Math.max(
+              0.05,
+              requestedStep
+            )
           )
-        )
-      : 0.25;
+        : 0.25;
     if (
       state.phase === 'printing' ||
       state.phase === 'preparing'
@@ -910,13 +707,8 @@ async function hydrateAllPages(scrollStep = 0.25) {
       };
     }
 
-
-    /*
-     * Đọc shell ban đầu.
-     */
     const initial =
-      collectPages();
-
+      collectPages(false);
 
     if (!initial.pages.length) {
       Object.assign(state, {
@@ -931,7 +723,6 @@ async function hydrateAllPages(scrollStep = 0.25) {
       };
     }
 
-
     Object.assign(state, {
       phase: 'preparing',
 
@@ -942,70 +733,50 @@ async function hydrateAllPages(scrollStep = 0.25) {
         initial.pages.length
     });
 
+    printController = new AbortController();
+    const { signal } = printController;
 
     try {
-      /*
-       * BƯỚC 1:
-       *
-       * Auto scroll xuống từ từ
-       * để Studocu populate:
-       *
-       * text
-       * img
-       * table
-       * ...
-       */
-      const hydration =
+      const fullyScrolled =
         await hydrateAllPages(
-          scrollStep
+          scrollStep,
+          signal
         );
+      signal.throwIfAborted();
 
-
-      /*
-       * BƯỚC 2:
-       *
-       * DOM đã thay đổi.
-       * BẮT BUỘC collect lại.
-       */
       const refreshed =
         collectPages();
 
+      if (!refreshed.pages.length) throw new Error('No printable pages found in this document.');
+      const { count, sample } = refreshed.missing;
+      if (count) {
+        const indexes = sample.length ? ` (page indexes: ${sample.join(', ')}${count > sample.length ? ', …' : ''})` : '';
+        throw new Error(`Missing ${count} Studocu page(s)${indexes}. Try printing again.`);
+      }
+      if (!fullyScrolled) throw new Error('Studocu did not finish loading the document. Try printing again.');
 
       Object.assign(state, {
         phase: 'preparing',
 
         message:
-          hydration.timedOut
-            ? (
-              `Loaded ${hydration.hydrated}/${hydration.total} pages ` +
-              `(timed out) • Loading images…`
-            )
-            : (
-              `Loaded ${hydration.hydrated}/${hydration.total} pages ` +
-              `• Loading images…`
-            ),
+          `Loaded ${refreshed.pages.length} pages • Loading images…`,
 
         pageCount:
           refreshed.pages.length
       });
 
-
-      /*
-       * BƯỚC 3:
-       *
-       * Sau khi <img> đã xuất hiện,
-       * mới force lazy -> eager.
-       */
       const imageResult =
         await forceEagerImages(
-          refreshed.pages
+          refreshed.pages,
+          signal
         );
+      signal.throwIfAborted();
 
-      if (!refreshed.pages.length) throw new Error('No printable pages found in this document.');
       if (imageResult.loaded < imageResult.total) {
         throw new Error(`Could not load ${imageResult.total - imageResult.loaded} image(s). Try printing again.`);
       }
-
+      const unloaded = refreshed.pages.filter(page => !hasMaterializedContent(page)).length;
+      if (unloaded) throw new Error(`${unloaded} Studocu page(s) did not load. Try printing again.`);
 
       Object.assign(state, {
         phase: 'preparing',
@@ -1018,22 +789,19 @@ async function hydrateAllPages(scrollStep = 0.25) {
           refreshed.pages.length
       });
 
-
-      /*
-       * BƯỚC 4:
-       *
-       * Sau cùng mới sửa layout
-       * để phục vụ print.
-       */
       await prepare(
         refreshed.pages,
         refreshed.indexes,
-        refreshed.missing,
-        refreshed.rawCount
+        refreshed.rawCount,
+        signal
       );
     }
 
     catch (e) {
+      if (signal.aborted) {
+        restore('Print cancelled.', { keepScroll: true });
+        return { ...state };
+      }
       restore();
 
       Object.assign(state, {
@@ -1045,51 +813,39 @@ async function hydrateAllPages(scrollStep = 0.25) {
       });
     }
 
-
     return {
       ...state
     };
   }
 
-
-  // ============================================================
-  // PREPARE PRINT
-  // ============================================================
-
   async function prepare(
     pages,
     indexes,
-    missing,
-    rawCount
+    rawCount,
+    signal
   ) {
     try {
-      /*
-       * Tới đây Studocu đã hydrate xong.
-       *
-       * Giờ mới ép:
-       * display:block
-       * wrapper
-       * print layout...
-       */
       markLayout(pages);
 
-
       await frame();
+      signal.throwIfAborted();
       await frame();
-
+      signal.throwIfAborted();
 
       if (document.fonts) {
-        await document.fonts.ready;
+        let stopWaiting;
+        const cancelled = new Promise(resolve => { stopWaiting = resolve; });
+        signal.addEventListener('abort', stopWaiting, { once: true });
+        try {
+          await Promise.race([document.fonts.ready, cancelled]);
+        } finally {
+          signal.removeEventListener('abort', stopWaiting);
+        }
+        signal.throwIfAborted();
       }
-
-
-      // --------------------------------------------------------
-      // 1. MEASURE
-      // --------------------------------------------------------
 
       const sizes =
         pages.map(measure);
-
 
       const ref =
         sizes.find(
@@ -1098,13 +854,11 @@ async function hydrateAllPages(scrollStep = 0.25) {
             s.h > 0
         );
 
-
       if (!ref) {
         throw new Error(
           'Could not measure the page size (all dimensions are zero).'
         );
       }
-
 
       sizes.forEach(s => {
         if (
@@ -1119,170 +873,87 @@ async function hydrateAllPages(scrollStep = 0.25) {
         }
       });
 
+      const names = new Map();
+      sizes.forEach(({ w, h }) => {
+        names.set(`sn-${w}x${h}`, { w, h });
+      });
 
-      // --------------------------------------------------------
-      // 2. PAGE SIZE
-      // --------------------------------------------------------
-
-      const names =
-        new Map();
-
+      const multiSize = names.size > 1;
+      const first = sizes[0];
 
       pages.forEach((p, i) => {
-        const {
-          w,
-          h
-        } = sizes[i];
+        const { w, h } = sizes[i];
+        const key = `sn-${w}x${h}`;
 
-
-        const key =
-          `sn-${w}x${h}`;
-
-
-        names.set(
-          key,
-          {
-            w,
-            h
-          }
-        );
-
-
-        originalPageStyles.set(p, ['width', 'height', 'page'].map(property => [
+        originalPageStyles.set(p, ['width', 'height', 'page', 'zoom', '--sn-w', '--sn-h'].map(property => [
           property,
           p.style.getPropertyValue(property),
           p.style.getPropertyPriority(property)
         ]));
 
-        p.style.setProperty(
-          'width',
-          w + 'px',
-          'important'
-        );
-
-
-        p.style.setProperty(
-          'height',
-          h + 'px',
-          'important'
-        );
-
-
-        p.style.setProperty(
-          'page',
-          key
-        );
+        p.style.setProperty('width', w + 'px', 'important');
+        p.style.setProperty('height', h + 'px', 'important');
+        p.style.setProperty('zoom', 'var(--sn-zoom, 1)', 'important');
+        if (multiSize) {
+          p.style.setProperty('page', key, 'important');
+          p.style.setProperty('--sn-w', (w + 2) + 'px');
+          p.style.setProperty('--sn-h', (h + 2) + 'px');
+        }
       });
 
+      pageStyle = document.createElement('style');
 
-      pageStyle =
-        document.createElement(
-          'style'
-        );
+      const fitToSheet = (wExpr, hExpr) =>
+        `min(1, tan(atan2(100vh, ${hExpr})), tan(atan2(100vw, ${wExpr})))`;
 
+      let pageRules;
+      if (multiSize) {
+        const fitActive = `min(1, tan(atan2(max(0px, 100vw - ${first.w + PAGE_PAD + 2}px, ${first.w + PAGE_PAD - 2}px - 100vw, 100vh - ${first.h + PAGE_PAD + 2}px, ${first.h + PAGE_PAD - 2}px - 100vh), 1px)))`;
+        pageRules =
+          `  @page { size: ${first.w + PAGE_PAD}px ${first.h + PAGE_PAD}px; margin: 0; }\n` +
+          [...names]
+            .map(([k, v]) => `  @page ${k} { size: ${v.w + PAGE_PAD}px ${v.h + PAGE_PAD}px; margin: 0; }`)
+            .join('\n') +
+          `\n  :root { --sn-fit: ${fitActive}; }` +
+          `\n  body.studocu-native-print .page-content.studocu-valid-page { --sn-zoom: max(calc(1 - var(--sn-fit)), ${fitToSheet('var(--sn-w)', 'var(--sn-h)')}); }`;
+      } else {
+        pageRules =
+          `  @page { size: ${first.w + PAGE_PAD}px ${first.h + PAGE_PAD}px; margin: 0; }\n` +
+          `  body.studocu-native-print .page-content.studocu-valid-page { --sn-zoom: ${fitToSheet(`${first.w + 2}px`, `${first.h + 2}px`)}; }`;
+      }
 
-      pageStyle.textContent =
-        '@media print {\n' +
-
-        [...names]
-          .map(
-            ([k, v]) =>
-              `  @page ${k} { size: ${v.w}px ${v.h}px; margin: 0; }`
-          )
-          .join('\n') +
-
-        '\n}';
-
+      pageStyle.textContent = `@media print {\n${pageRules}\n}`;
 
       document.head.appendChild(
         pageStyle
       );
 
-
       await frame();
+      signal.throwIfAborted();
 
-
-      // --------------------------------------------------------
-      // 3. DEBUG
-      // --------------------------------------------------------
-
-      const rows =
-        pages.map((p, i) => {
-          const r =
-            p.getBoundingClientRect();
-
-          return {
-            index:
-              indexes[i],
-
-            width:
-              sizes[i].w,
-
-            height:
-              sizes[i].h,
-
-            box:
-              `${sizes[i].boxW}x${sizes[i].boxH}`,
-
-            scroll:
-              `${sizes[i].scrollW}x${sizes[i].scrollH}`,
-
-            visual:
-              `${Math.round(r.width)}x${Math.round(r.height)}`,
-
-            text:
-              hasText(p)
-          };
-        });
-
-
-      console.table(rows);
-
-
-      const skewed =
-        rows.filter(r => {
-          const [
-            vw,
-            vh
-          ] =
-            r.visual
-              .split('x')
-              .map(Number);
-
-
-          return (
-            Math.abs(
-              vw - r.width
-            ) > 2 ||
-
-            Math.abs(
-              vh - r.height
-            ) > 2
-          );
-        }).length;
-
+      const skewed = pages.filter((page, i) => {
+        const { width, height } = page.getBoundingClientRect();
+        return Math.abs(Math.round(width) - sizes[i].w) > 2 ||
+          Math.abs(Math.round(height) - sizes[i].h) > 2;
+      }).length;
 
       const sizeCount =
         names.size;
-
 
       const textPageCount =
         pages.filter(
           hasText
         ).length;
 
-
       let msg =
         `Printing ${pages.length} page(s) ` +
         (indexes.includes(null) ? '' : `(index ${indexes[0]}–${indexes.at(-1)}) `) +
         `• Page elements: ${rawCount}`;
 
-
       msg +=
         sizeCount === 1
           ? ` • Page size: ${ref.w}×${ref.h} px`
           : ` • ${sizeCount} different page sizes`;
-
 
       if (
         pages.length -
@@ -1295,19 +966,10 @@ async function hydrateAllPages(scrollStep = 0.25) {
           }`;
       }
 
-
       if (skewed) {
         msg +=
           ` • Pages with skewed transforms: ${skewed}`;
       }
-
-
-      if (missing.count) {
-        msg +=
-          ` • Missing page indexes (${missing.count}): ${missing.sample.join(', ')}` +
-          `${missing.count > missing.sample.length ? '…' : ''}`;
-      }
-
 
       Object.assign(state, {
         phase: 'printing',
@@ -1315,7 +977,6 @@ async function hydrateAllPages(scrollStep = 0.25) {
         pageCount: pages.length,
         textPageCount
       });
-
 
       window.addEventListener(
         'afterprint',
@@ -1326,17 +987,18 @@ async function hydrateAllPages(scrollStep = 0.25) {
           ),
 
         {
-          once: true
+          once: true,
+          signal
         }
       );
 
-
       requestAnimationFrame(
-        () => window.print()
+        () => { if (!signal.aborted) window.print(); }
       );
     }
 
     catch (e) {
+      if (signal.aborted) throw e;
       restore();
 
       Object.assign(state, {
@@ -1346,28 +1008,29 @@ async function hydrateAllPages(scrollStep = 0.25) {
     }
   }
 
-
-  // ============================================================
-  // API
-  // ============================================================
-
   const api = {
-    start,
-    restore,
+    start(options) {
+      if (preparation) return Promise.resolve({ ...state });
+      preparation = start(options).finally(() => { preparation = undefined; });
+      return preparation;
+    },
+    async restore() {
+      if (state.phase === 'preparing') {
+        printController.abort();
+        await preparation;
+      } else if (state.phase === 'printing') {
+        restore('Print cancelled.', { keepScroll: true });
+      }
+      return { ...state };
+    },
 
     getState: () => ({
       ...state
     })
   };
 
-
   globalThis.StudocuNativePrint =
     api;
-
-
-  // ============================================================
-  // MESSAGE LISTENER
-  // ============================================================
 
   chrome.runtime.onMessage.addListener(
     (
@@ -1381,7 +1044,6 @@ async function hydrateAllPages(scrollStep = 0.25) {
       ) {
         return;
       }
-
 
       if (
         message.command ===
@@ -1403,18 +1065,12 @@ async function hydrateAllPages(scrollStep = 0.25) {
           .then(respond);
       }
 
-
       else if (
         message.command ===
         'restore'
       ) {
-        api.restore();
-
-        respond(
-          api.getState()
-        );
+        api.restore().then(respond);
       }
-
 
       return true;
     }

@@ -1,6 +1,3 @@
-/*
- * Clear cookies for both supported Studocu domains.
- */
 async function clearCookiesOldLogic() {
   const allCookies = (await Promise.all([
     chrome.cookies.getAll({ domain: 'studocu.com' }),
@@ -37,14 +34,11 @@ async function clearCookiesOldLogic() {
   return { count, failed };
 }
 
-/*
- * Nhận lệnh từ popup
- */
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === 'CLEAR_COOKIES_OLD_LOGIC') {
     clearCookiesOldLogic()
       .then(result => sendResponse({ ok: true, ...result }))
       .catch(error => sendResponse({ ok: false, error: error.message }));
-    return true; // Giữ kênh message bất đồng bộ
+    return true;
   }
 });
