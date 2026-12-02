@@ -73,7 +73,10 @@
       if (!element.hasAttribute('style')) state.styleless.add(element);
     }
     style.setProperty(property, value, 'important');
-    state.styleSnapshots.get(element).set(property, { original, priority, applied: style.getPropertyValue(property) });
+    const props = state.styleSnapshots.get(element);
+    const applied = style.getPropertyValue(property);
+    if (!props.has(property)) props.set(property, { original, priority, applied });
+    else props.get(property).applied = applied;
   }
 
   function findScroller(root) {
@@ -282,6 +285,7 @@
     const [first] = list;
     const fitToSheet = (width, height) =>
       `min(1,tan(atan2(100vh,${height + 2}px)),tan(atan2(100vw,${width + 2}px)))`;
+    let atPages = `@page{size:${first.width + PAGE_PAD}px ${first.height + PAGE_PAD}px;margin:0}`;
     let pageRules;
     if (list.length > 1) {
       const fitActive = `min(1,tan(atan2(max(0px,100vw - ${first.width + PAGE_PAD + 2}px,${first.width + PAGE_PAD - 2}px - 100vw,100vh - ${first.height + PAGE_PAD + 2}px,${first.height + PAGE_PAD - 2}px - 100vh),1px)))`;
@@ -289,22 +293,22 @@
         const { width, height } = state.pageSizes.get(index);
         setAttr(state, page, 'data-snp-page-type', sizes.get(`${width}x${height}`).name);
       }
+      atPages += '\n' + list.map(({ name, width, height }) =>
+        `@page ${name}{size:${width + PAGE_PAD}px ${height + PAGE_PAD}px;margin:0}`
+      ).join('\n');
       pageRules =
-        `@page{size:${first.width + PAGE_PAD}px ${first.height + PAGE_PAD}px;margin:0}\n` +
         `:root{--snp-fit:${fitActive}}\n` +
         list.map(({ name, width, height }) =>
-          `@page ${name}{size:${width + PAGE_PAD}px ${height + PAGE_PAD}px;margin:0}` +
           `.snp-page[data-snp-page-type="${name}"]{page:${name}!important;width:${width}px!important;height:${height}px!important;--snp-zoom:max(calc(1 - var(--snp-fit)),${fitToSheet(width, height)})}`
         ).join('\n');
     } else {
-      pageRules =
-        `@page{size:${first.width + PAGE_PAD}px ${first.height + PAGE_PAD}px;margin:0}\n` +
-        `.snp-page{--snp-zoom:${fitToSheet(first.width, first.height)}}`;
+      pageRules = `.snp-page{--snp-zoom:${fitToSheet(first.width, first.height)}}`;
     }
 
     const style = document.createElement('style');
     style.id = PRINT_STYLE_ID;
     style.textContent = `
+      ${atPages}
       @media print {
         ${pageRules}
         html, body { margin:0!important; padding:0!important; width:auto!important; height:auto!important; min-height:0!important; overflow:visible!important; background:#fff!important; }
@@ -419,7 +423,7 @@
     window[STATE_KEY] = state;
     try {
       const speedFactor = Number.isFinite(options.speedFactor) ? options.speedFactor : 1;
-      await hydrate(viewer, state, Math.min(2, Math.max(0.4, speedFactor)));
+      await hydrate(viewer, state, Math.min(2.5, Math.max(0.35, speedFactor)));
       state.controller.signal.throwIfAborted();
       installPrintMode(viewer, state);
       state.phase = 'printing';

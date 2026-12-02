@@ -1,4 +1,4 @@
-﻿:root {
+:root {
   color-scheme: dark;
   font: 13px/1.5 system-ui, sans-serif;
   color: #d8dadd;
@@ -85,6 +85,10 @@ button {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 8px;
+}
+
+.print-actions:has(#cancelBtn[hidden]) {
+  grid-template-columns: 1fr;
 }
 
 .primary {

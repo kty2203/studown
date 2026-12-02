@@ -1,7 +1,12 @@
-async function clearCookiesOldLogic() {
+async function clearCookiesOldLogic(storeId, tabId) {
+  if (!storeId && tabId !== undefined) {
+    const stores = await chrome.cookies.getAllCookieStores();
+    storeId = stores.find(s => s.tabIds.includes(tabId))?.id;
+  }
+  const base = { partitionKey: {}, ...(storeId ? { storeId } : {}) };
   const allCookies = (await Promise.all([
-    chrome.cookies.getAll({ domain: 'studocu.com' }),
-    chrome.cookies.getAll({ domain: 'studocu.vn' })
+    chrome.cookies.getAll({ ...base, domain: 'studocu.com' }),
+    chrome.cookies.getAll({ ...base, domain: 'studocu.vn' })
   ])).flat();
   let count = 0;
   let failed = 0;
@@ -21,6 +26,10 @@ async function clearCookiesOldLogic() {
       details.partitionKey = cookie.partitionKey;
     }
 
+    if (cookie.firstPartyDomain) {
+      details.firstPartyDomain = cookie.firstPartyDomain;
+    }
+
     try {
       const removed = await chrome.cookies.remove(details);
       if (removed) count++;
@@ -36,7 +45,7 @@ async function clearCookiesOldLogic() {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === 'CLEAR_COOKIES_OLD_LOGIC') {
-    clearCookiesOldLogic()
+    clearCookiesOldLogic(message.storeId, message.tabId)
       .then(result => sendResponse({ ok: true, ...result }))
       .catch(error => sendResponse({ ok: false, error: error.message }));
     return true;

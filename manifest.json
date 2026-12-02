@@ -1,9 +1,18 @@
 {
   "manifest_version": 3,
   "name": "studown",
-  "version": "1.1",
-  "description": "Prepare and print documents on Studocu and Scribd.",
-  "minimum_chrome_version": "119",
+  "version": "1.2",
+  "description": "Prepare and print documents on Studocu, Scribd, and Google Drive.",
+  "minimum_chrome_version": "121",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "studown@kty2203.github.io",
+      "strict_min_version": "140.0",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
+    }
+  },
   "permissions": [
     "activeTab",
     "scripting",
@@ -14,10 +23,13 @@
     "*://*.studocu.com/*",
     "*://*.studocu.vn/*",
     "https://scribd.com/*",
-    "https://*.scribd.com/*"
+    "https://*.scribd.com/*",
+    "*://*.drive.google.com/*",
+    "*://*.docs.google.com/*"
   ],
   "background": {
-    "service_worker": "background.js"
+    "service_worker": "background.js",
+    "scripts": ["background.js"]
   },
   "action": {
     "default_popup": "popup.html",

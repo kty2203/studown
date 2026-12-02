@@ -594,6 +594,11 @@
         NodeFilter.SHOW_TEXT
       );
 
+    const range =
+      document.createRange();
+
+    let lastParent = null;
+    let lastParentHidden = false;
     let node;
 
     while (
@@ -612,19 +617,20 @@
         node.parentElement;
 
       if (parent) {
-        const style =
-          getComputedStyle(parent);
+        if (parent !== lastParent) {
+          const style =
+            getComputedStyle(parent);
 
-        if (
-          style.display === 'none' ||
-          style.visibility === 'hidden'
-        ) {
+          lastParent = parent;
+          lastParentHidden =
+            style.display === 'none' ||
+            style.visibility === 'hidden';
+        }
+
+        if (lastParentHidden) {
           continue;
         }
       }
-
-      const range =
-        document.createRange();
 
       range.selectNodeContents(node);
 
@@ -644,8 +650,6 @@
             );
         }
       }
-
-      range.detach?.();
     }
 
     const originalW =
@@ -869,7 +873,6 @@
         ) {
           s.w = ref.w;
           s.h = ref.h;
-          s.fallback = true;
         }
       });
 
@@ -906,23 +909,22 @@
       const fitToSheet = (wExpr, hExpr) =>
         `min(1, tan(atan2(100vh, ${hExpr})), tan(atan2(100vw, ${wExpr})))`;
 
+      let atPages = `@page { size: ${first.w + PAGE_PAD}px ${first.h + PAGE_PAD}px; margin: 0; }`;
       let pageRules;
       if (multiSize) {
         const fitActive = `min(1, tan(atan2(max(0px, 100vw - ${first.w + PAGE_PAD + 2}px, ${first.w + PAGE_PAD - 2}px - 100vw, 100vh - ${first.h + PAGE_PAD + 2}px, ${first.h + PAGE_PAD - 2}px - 100vh), 1px)))`;
+        atPages += '\n' + [...names]
+          .map(([k, v]) => `@page ${k} { size: ${v.w + PAGE_PAD}px ${v.h + PAGE_PAD}px; margin: 0; }`)
+          .join('\n');
         pageRules =
-          `  @page { size: ${first.w + PAGE_PAD}px ${first.h + PAGE_PAD}px; margin: 0; }\n` +
-          [...names]
-            .map(([k, v]) => `  @page ${k} { size: ${v.w + PAGE_PAD}px ${v.h + PAGE_PAD}px; margin: 0; }`)
-            .join('\n') +
-          `\n  :root { --sn-fit: ${fitActive}; }` +
-          `\n  body.studocu-native-print .page-content.studocu-valid-page { --sn-zoom: max(calc(1 - var(--sn-fit)), ${fitToSheet('var(--sn-w)', 'var(--sn-h)')}); }`;
+          `  :root { --sn-fit: ${fitActive}; }\n` +
+          `  body.studocu-native-print .page-content.studocu-valid-page { --sn-zoom: max(calc(1 - var(--sn-fit)), ${fitToSheet('var(--sn-w)', 'var(--sn-h)')}); }`;
       } else {
         pageRules =
-          `  @page { size: ${first.w + PAGE_PAD}px ${first.h + PAGE_PAD}px; margin: 0; }\n` +
           `  body.studocu-native-print .page-content.studocu-valid-page { --sn-zoom: ${fitToSheet(`${first.w + 2}px`, `${first.h + 2}px`)}; }`;
       }
 
-      pageStyle.textContent = `@media print {\n${pageRules}\n}`;
+      pageStyle.textContent = `${atPages}\n@media print {\n${pageRules}\n}`;
 
       document.head.appendChild(
         pageStyle
