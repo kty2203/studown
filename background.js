@@ -3,7 +3,8 @@ async function clearCookiesOldLogic(storeId, tabId) {
     const stores = await chrome.cookies.getAllCookieStores();
     storeId = stores.find(s => s.tabIds.includes(tabId))?.id;
   }
-  const base = { partitionKey: {}, ...(storeId ? { storeId } : {}) };
+  if (!storeId) throw new Error('Could not identify the cookie store for this tab.');
+  const base = { partitionKey: {}, storeId };
   const allCookies = (await Promise.all([
     chrome.cookies.getAll({ ...base, domain: 'studocu.com' }),
     chrome.cookies.getAll({ ...base, domain: 'studocu.vn' })

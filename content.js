@@ -203,10 +203,12 @@
     state.moved = { node: moved, parent: moved.parentNode, next: moved.nextSibling };
     addClass(state, moved, 'snp-printwrap');
     normalizeContainer(state, moved);
-    for (const child of moved.children) {
-      if (child !== root && !child.contains(root)) {
-        addClass(state, child, 'snp-hide');
-        setStyle(state, child, 'display', 'none');
+    if (moved !== root) {
+      for (const child of moved.children) {
+        if (!child.contains(root)) {
+          addClass(state, child, 'snp-hide');
+          setStyle(state, child, 'display', 'none');
+        }
       }
     }
     document.body.appendChild(moved);

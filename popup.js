@@ -219,7 +219,7 @@ async function runDrivePdfDownloader(scrollDelay = 250) {
     };
 
     setScrollTop(0);
-    await new Promise((resolve, reject) => {
+    const reachedBottom = await new Promise((resolve, reject) => {
       let lastScrollTop = -1;
       let sameScrollCount = 0;
       const timer = setInterval(() => {
@@ -228,9 +228,10 @@ async function runDrivePdfDownloader(scrollDelay = 250) {
           sameScrollCount = scrollTop === lastScrollTop ? sameScrollCount + 1 : 0;
           lastScrollTop = scrollTop;
 
-          if (scrollTop + clientHeight >= scrollHeight - 15 || sameScrollCount >= 4) {
+          const atBottom = scrollTop + clientHeight >= scrollHeight - 15;
+          if (atBottom || sameScrollCount >= 4) {
             clearInterval(timer);
-            resolve();
+            resolve(atBottom);
             return;
           }
 
@@ -242,6 +243,11 @@ async function runDrivePdfDownloader(scrollDelay = 250) {
       }, scrollDelay);
     });
 
+    if (!reachedBottom) {
+      const message = 'Scrolling stopped before the end of the document. Open the viewer and try again.';
+      alert(message);
+      return { ok: false, reason: 'scroll-stalled', message };
+    }
     await new Promise((resolve) => setTimeout(resolve, scrollDelay * 2));
 
     // shortcut: post-scroll collection assumes Drive keeps scrolled img nodes in DOM; upgrade to incremental capture during scroll if long PDFs virtualize pages.
@@ -289,11 +295,12 @@ async function runDrivePdfDownloader(scrollDelay = 250) {
       }
     };
 
-    const imgTimeout = scrollDelay * 60;
+    const imageDeadline = Date.now() + scrollDelay * 60;
     const loadAndEncode = (img) => {
       if (img.complete) {
         return Promise.resolve(img.naturalWidth > 0 ? encodeImage(img) : null);
       }
+      if (Date.now() >= imageDeadline) return Promise.resolve(null);
       return new Promise((resolve) => {
         const cleanup = () => {
           clearTimeout(timer);
@@ -311,19 +318,11 @@ async function runDrivePdfDownloader(scrollDelay = 250) {
         const timer = setTimeout(() => {
           cleanup();
           resolve(null);
-        }, imgTimeout);
+        }, imageDeadline - Date.now());
         img.addEventListener('load', onLoad, { once: true });
         img.addEventListener('error', onError, { once: true });
       });
     };
-
-    const pages = await Promise.all(Array.from(images).map(loadAndEncode));
-    const validPages = pages.filter(Boolean);
-    if (!validPages.length) {
-      const message = 'Could not encode any Google Drive page images into PDF.';
-      alert(message);
-      return { ok: false, reason: 'no-valid-pages', message };
-    }
 
     const resolveTitle = () => {
       const titleXPath = '//span[@jsaction="rcuQ6b:F0Vcgd;M3WHIb:F0Vcgd;mDxDgd:F0Vcgd;AZVkdb:H3iWxb"]';
@@ -373,8 +372,14 @@ async function runDrivePdfDownloader(scrollDelay = 250) {
       const a4Height = 841.89;
       let pdf;
 
-      for (let i = 0; i < validPages.length; i++) {
-        const page = validPages[i];
+      const failedPages = [];
+      for (let i = 0; i < images.length; i++) {
+        const page = await loadAndEncode(images[i]);
+        if (!page) {
+          failedPages.push(i + 1);
+          continue;
+        }
+        if (failedPages.length) continue;
         const orientation = page.isLandscape ? 'landscape' : 'portrait';
         const pageWidth = page.isLandscape ? a4Height : a4Width;
         const pageHeight = page.isLandscape ? a4Width : a4Height;
@@ -394,11 +399,11 @@ async function runDrivePdfDownloader(scrollDelay = 250) {
         const x = (pageWidth - targetWidth) / 2;
         const y = (pageHeight - targetHeight) / 2;
         pdf.addImage(page.src, 'JPEG', x, y, targetWidth, targetHeight, undefined, 'FAST');
-        validPages[i] = null;
       }
 
+      if (failedPages.length) throw new Error(`Could not read pages ${failedPages.join(', ')}. Retry the download.`);
       pdf.save(`${title}.pdf`);
-      return { ok: true, pages: validPages.length, title };
+      return { ok: true, pages: images.length, title };
     } catch (err) {
       const message = `Could not generate PDF: ${err?.message || err}`;
       alert(message);

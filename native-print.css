@@ -82,5 +82,3 @@ body.studocu-native-print .page-content.studocu-native-print-last {
   break-after: auto !important;
   page-break-after: auto !important;
 }
-
-@page { margin: 0; }
