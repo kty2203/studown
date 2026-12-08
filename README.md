@@ -23,9 +23,10 @@ studown is a Manifest V3 browser extension for Chrome and Firefox that prints or
 
 ### Firefox
 
-1. Open Firefox and go to `about:debugging#/runtime/this-firefox`.
-2. Click Load Temporary Add-on… and select `manifest.json` inside the `studown` folder.
-3. If needed, open `about:addons`, select studown, and grant site permissions under Permissions.
+1. Make a separate copy of the `studown` folder for Firefox. In that copy's `manifest.json`, replace `"service_worker": "background.js"` with `"scripts": ["background.js"]` inside `background`.
+2. Open Firefox and go to `about:debugging#/runtime/this-firefox`.
+3. Click Load Temporary Add-on… and select the edited `manifest.json`.
+4. If needed, open `about:addons`, select studown, and grant site permissions under Permissions.
 
 ## Usage
 
